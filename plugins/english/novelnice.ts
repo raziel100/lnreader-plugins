@@ -56,9 +56,20 @@ const sanitizeChapterTitle = (
   rawTitle: string,
   chapterNumber: number,
 ): string => {
-  const cleaned = clean(rawTitle);
+  let cleaned = clean(rawTitle);
   if (!cleaned || UI_ACTION_TITLE_RE.test(cleaned)) {
     return `Chapter ${chapterNumber}`;
+  }
+  // Remove duplicacao do tipo "Chapter 197 - Chapter 197: Titulo"
+  const dupPrefixRe = new RegExp(
+    `^chapter\\s+${chapterNumber}\\s*[-–—:|]\\s*chapter\\s+${chapterNumber}\\s*[:–—-]?\\s*`,
+    'i',
+  );
+  if (dupPrefixRe.test(cleaned)) {
+    const rest = cleaned.replace(dupPrefixRe, '').trim();
+    cleaned = rest
+      ? `Chapter ${chapterNumber}: ${rest}`
+      : `Chapter ${chapterNumber}`;
   }
   return cleaned;
 };
@@ -68,7 +79,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.3';
+  version = '2.4.5';
 
   filters = {
     genre: {
@@ -196,7 +207,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   private extractChaptersFromHtml(
     html: string,
     novelPath: string,
-    chapterMap: Map<string, Plugin.ChapterItem>,
+    byNumber: Map<number, Plugin.ChapterItem>,
   ): { added: number; maxChapterNum: number; declaredTotal: number } {
     const $ = loadCheerio(html);
     const mainText = clean($('main').text());
@@ -228,22 +239,30 @@ class NovelNicePlugin implements Plugin.PluginBase {
         if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
         maxChapterNum = Math.max(maxChapterNum, chapterNumber);
 
-        const canonicalPath = `${novelPath}/chapter-${chapterNumber}`;
         const name = sanitizeChapterTitle(rawCandidate, chapterNumber);
+        const existing = byNumber.get(chapterNumber);
 
-        const existing = chapterMap.get(canonicalPath);
         if (!existing) {
-          chapterMap.set(canonicalPath, {
+          byNumber.set(chapterNumber, {
             name,
-            path: canonicalPath,
+            path: hrefPath,
             chapterNumber,
           });
           added++;
-        } else if (
-          existing.name === `Chapter ${chapterNumber}` &&
-          name !== `Chapter ${chapterNumber}`
-        ) {
-          existing.name = name;
+        } else {
+          // Prioriza o path real extraido do link se o anterior era apenas fallback numerico
+          if (
+            existing.path === `${novelPath}/chapter-${chapterNumber}` &&
+            hrefPath !== existing.path
+          ) {
+            existing.path = hrefPath;
+          }
+          if (
+            existing.name === `Chapter ${chapterNumber}` &&
+            name !== `Chapter ${chapterNumber}`
+          ) {
+            existing.name = name;
+          }
         }
       },
     );
@@ -280,50 +299,45 @@ class NovelNicePlugin implements Plugin.PluginBase {
       /\b(Completed|Ongoing|On Hold|Hiatus|Dropped|Cancelled)\b/i,
     );
 
-    const chapterMap = new Map<string, Plugin.ChapterItem>();
-    const firstPage = this.extractChaptersFromHtml(html, path, chapterMap);
+    const byNumber = new Map<number, Plugin.ChapterItem>();
+    const firstPage = this.extractChaptersFromHtml(html, path, byNumber);
 
     let totalTarget = Math.max(
       firstPage.declaredTotal,
       firstPage.maxChapterNum,
     );
 
-    if (totalTarget > chapterMap.size || chapterMap.size >= 100) {
+    if (totalTarget > byNumber.size || byNumber.size >= 100) {
       const maxPages = Math.max(2, Math.ceil((totalTarget || 1000) / 50));
       for (let page = 2; page <= maxPages; page++) {
         try {
           const pageHtml = await this.fetchHtml(`${url}?page=${page}`);
-          const res = this.extractChaptersFromHtml(pageHtml, path, chapterMap);
+          const res = this.extractChaptersFromHtml(pageHtml, path, byNumber);
           totalTarget = Math.max(
             totalTarget,
             res.declaredTotal,
             res.maxChapterNum,
           );
           if (res.added === 0) break;
-          if (totalTarget > 0 && chapterMap.size >= totalTarget) break;
+          if (totalTarget > 0 && byNumber.size >= totalTarget) break;
         } catch {
           break;
         }
       }
     }
 
-    const upperBound = Math.max(
-      totalTarget,
-      ...Array.from(chapterMap.values()).map(c => c.chapterNumber || 0),
-      0,
-    );
+    const upperBound = Math.max(totalTarget, ...Array.from(byNumber.keys()), 0);
     for (let number = 1; number <= upperBound; number++) {
-      const canonicalPath = `${path}/chapter-${number}`;
-      if (!chapterMap.has(canonicalPath)) {
-        chapterMap.set(canonicalPath, {
+      if (!byNumber.has(number)) {
+        byNumber.set(number, {
           name: `Chapter ${number}`,
-          path: canonicalPath,
+          path: `${path}/chapter-${number}`,
           chapterNumber: number,
         });
       }
     }
 
-    const chapters = Array.from(chapterMap.values()).sort(
+    const chapters = Array.from(byNumber.values()).sort(
       (a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0),
     );
 
