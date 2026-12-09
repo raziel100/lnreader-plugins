@@ -42,12 +42,33 @@ const statusFrom = (value: string): NovelStatus => {
   return NovelStatus.Unknown;
 };
 
+const parseChapterNumber = (textOrPath: string): number | undefined => {
+  const match = textOrPath.match(/(?:^|[^\d])chapter[-_\s#]*(\d+(?:\.\d+)?)/i);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  return Number.isFinite(num) ? num : undefined;
+};
+
+const UI_ACTION_TITLE_RE =
+  /^(start reading|continue reading|read now|latest chapter|next chapter|prev(?:ious)? chapter)$/i;
+
+const sanitizeChapterTitle = (
+  rawTitle: string,
+  chapterNumber: number,
+): string => {
+  const cleaned = clean(rawTitle);
+  if (!cleaned || UI_ACTION_TITLE_RE.test(cleaned)) {
+    return `Chapter ${chapterNumber}`;
+  }
+  return cleaned;
+};
+
 class BoxNovelPlugin implements Plugin.PluginBase {
   id = 'boxnovel';
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.2';
+  version = '2.4.4';
 
   filters = {
     genre: {
@@ -172,6 +193,64 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     return this.parseNovelCards(html);
   }
 
+  private extractChaptersFromHtml(
+    html: string,
+    novelPath: string,
+    chapterMap: Map<string, Plugin.ChapterItem>,
+  ): { added: number; maxChapterNum: number; declaredTotal: number } {
+    const $ = loadCheerio(html);
+    const mainText = clean($('main').text());
+    const chapterCountMatch = mainText.match(/([\d,]+)\s+Chapters?\b/i);
+    const declaredTotal = chapterCountMatch
+      ? Number(chapterCountMatch[1].replace(/,/g, ''))
+      : 0;
+
+    let added = 0;
+    let maxChapterNum = 0;
+
+    $('a[href*="/chapter-"], a[href*="' + novelPath + '/"]').each(
+      (_, element) => {
+        const link = $(element);
+        const hrefPath = toPath(link.attr('href') || '');
+        if (!hrefPath.startsWith(novelPath + '/')) return;
+
+        const numFromPath = parseChapterNumber(hrefPath);
+        const rawCandidate =
+          link.attr('title') ||
+          link
+            .find('[class*="title"], [class*="chapter"], span, p')
+            .first()
+            .text() ||
+          link.text();
+        const numFromTitle = parseChapterNumber(rawCandidate);
+        const chapterNumber = numFromPath ?? numFromTitle;
+
+        if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
+        maxChapterNum = Math.max(maxChapterNum, chapterNumber);
+
+        const canonicalPath = `${novelPath}/chapter-${chapterNumber}`;
+        const name = sanitizeChapterTitle(rawCandidate, chapterNumber);
+
+        const existing = chapterMap.get(canonicalPath);
+        if (!existing) {
+          chapterMap.set(canonicalPath, {
+            name,
+            path: canonicalPath,
+            chapterNumber,
+          });
+          added++;
+        } else if (
+          existing.name === `Chapter ${chapterNumber}` &&
+          name !== `Chapter ${chapterNumber}`
+        ) {
+          existing.name = name;
+        }
+      },
+    );
+
+    return { added, maxChapterNum, declaredTotal };
+  }
+
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const path = toPath(novelPath);
     const url = SITE + path;
@@ -200,28 +279,53 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     const statusMatch = mainText.match(
       /\b(Completed|Ongoing|On Hold|Hiatus|Dropped|Cancelled)\b/i,
     );
-    const chapterCountMatch = mainText.match(/([\d,]+)\s+Chapters\b/i);
-    let chapterCount = chapterCountMatch
-      ? Number(chapterCountMatch[1].replace(/,/g, ''))
-      : 0;
 
-    $('a[href^="/' + path + '/chapter-"]').each((_, element) => {
-      const chapterPath = toPath($(element).attr('href') || '');
-      const number = Number(
-        chapterPath.match(/chapter-(\d+(?:\.\d+)?)$/i)?.[1],
-      );
-      if (Number.isFinite(number))
-        chapterCount = Math.max(chapterCount, number);
-    });
+    const chapterMap = new Map<string, Plugin.ChapterItem>();
+    const firstPage = this.extractChaptersFromHtml(html, path, chapterMap);
 
-    const chapters: Plugin.ChapterItem[] = [];
-    for (let number = 1; number <= chapterCount; number++) {
-      chapters.push({
-        name: 'Chapter ' + number,
-        path: path + '/chapter-' + number,
-        chapterNumber: number,
-      });
+    let totalTarget = Math.max(
+      firstPage.declaredTotal,
+      firstPage.maxChapterNum,
+    );
+
+    if (totalTarget > chapterMap.size || chapterMap.size >= 100) {
+      const maxPages = Math.max(2, Math.ceil((totalTarget || 1000) / 50));
+      for (let page = 2; page <= maxPages; page++) {
+        try {
+          const pageHtml = await this.fetchHtml(`${url}?page=${page}`);
+          const res = this.extractChaptersFromHtml(pageHtml, path, chapterMap);
+          totalTarget = Math.max(
+            totalTarget,
+            res.declaredTotal,
+            res.maxChapterNum,
+          );
+          if (res.added === 0) break;
+          if (totalTarget > 0 && chapterMap.size >= totalTarget) break;
+        } catch {
+          break;
+        }
+      }
     }
+
+    const upperBound = Math.max(
+      totalTarget,
+      ...Array.from(chapterMap.values()).map(c => c.chapterNumber || 0),
+      0,
+    );
+    for (let number = 1; number <= upperBound; number++) {
+      const canonicalPath = `${path}/chapter-${number}`;
+      if (!chapterMap.has(canonicalPath)) {
+        chapterMap.set(canonicalPath, {
+          name: `Chapter ${number}`,
+          path: canonicalPath,
+          chapterNumber: number,
+        });
+      }
+    }
+
+    const chapters = Array.from(chapterMap.values()).sort(
+      (a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0),
+    );
 
     let summary = clean(
       $('h3')
