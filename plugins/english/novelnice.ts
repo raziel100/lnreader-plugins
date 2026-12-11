@@ -24,6 +24,11 @@ const toPath = (value: string): string => {
   }
 };
 
+const toNovelPathWithSlash = (value: string): string => {
+  const cleanPath = toPath(value);
+  return cleanPath ? `${cleanPath}/` : '';
+};
+
 const absoluteUrl = (value?: string): string | undefined => {
   if (!value) return undefined;
   try {
@@ -119,11 +124,68 @@ const extractJsonLdBook = (
   return { author, name, image };
 };
 
+const extractNovelAuthor = (
+  $: ReturnType<typeof loadCheerio>,
+  html: string,
+  jsonLd: { author?: string },
+): string | undefined => {
+  // 1. Links diretos de autor no DOM
+  const domAuthors = $('a[href^="/novel-author/"], a[href^="/author/"]')
+    .map((_, element) => clean($(element).text()))
+    .get()
+    .filter(Boolean);
+  if (domAuthors.length) {
+    return [...new Set(domAuthors)].join(', ');
+  }
+
+  // 2. JSON-LD (application/ld+json)
+  if (jsonLd.author) {
+    return jsonLd.author;
+  }
+
+  // 3. Bloco de DOM que contem o rotulo "Author:" dentro de main
+  let blockAuthor: string | undefined;
+  $('main span, main div, main p').each((_, el) => {
+    if (blockAuthor) return;
+    const text = clean($(el).text());
+    if (/^Author\s*:/i.test(text) && text.length < 120) {
+      const extracted = clean(text.replace(/^Author\s*:/i, ''));
+      if (extracted) {
+        blockAuthor = extracted;
+      }
+    }
+  });
+  if (blockAuthor) {
+    return blockAuthor;
+  }
+
+  // 4. Payload serializado do Next.js (aspas normais ou escapadas)
+  const payloadMatch = html.match(
+    /(?:\\)?"author(?:\\)?"\s*:\s*(?:\[\s*\{\s*(?:\\)?"@type(?:\\)?"\s*:\s*(?:\\)?"Person(?:\\)?"\s*,\s*)?(?:\\)?"name(?:\\)?"\s*:\s*(?:\\)?"([^"\\]+)(?:\\)?"/i,
+  );
+  if (payloadMatch?.[1]) {
+    const parsed = clean(payloadMatch[1]);
+    if (parsed) return parsed;
+  }
+
+  // 5. Fallback no texto linear antes de Similar Novels
+  const headerText = clean($('main').text().split('Similar Novels')[0]);
+  const labelMatch = headerText.match(
+    /\bAuthor\s*:\s*(.+?)(?=\s+(?:Status|Chapters|Rating|Views|Genre|Synopsis|Start Reading)\b|$)/i,
+  );
+  if (labelMatch?.[1]) {
+    const parsed = clean(labelMatch[1]);
+    if (parsed) return parsed;
+  }
+
+  return undefined;
+};
+
 const extractNovelStatus = (
   $: ReturnType<typeof loadCheerio>,
   html: string,
 ): NovelStatus => {
-  // 1. Tenta extrair status do payload estruturado (com aspas normais ou escapadas)
+  // 1. Payload estruturado (aspas normais ou escapadas)
   const statusJsonMatch = html.match(
     /(?:\\)?"status(?:\\)?"\s*:\s*(?:\\)?"([^"\\]+)(?:\\)?"/i,
   );
@@ -134,7 +196,7 @@ const extractNovelStatus = (
     }
   }
 
-  // 2. Procura o bloco de metadados cujo texto contém "Status" antes de "Similar Novels"
+  // 2. Bloco de metadados com rotulo "Status" antes de "Similar Novels"
   const statusCardText = $('main div')
     .filter((_, el) => {
       const text = clean($(el).text());
@@ -170,7 +232,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.7';
+  version = '2.4.9';
 
   filters = {
     genre: {
@@ -247,8 +309,11 @@ class NovelNicePlugin implements Plugin.PluginBase {
 
     $('a[href^="/read/"]').each((_, element) => {
       const link = $(element);
-      const path = toPath(link.attr('href') || '');
-      if (!/^read\/[^/]+$/.test(path) || seen.has(path)) return;
+      const rawPath = toPath(link.attr('href') || '');
+      if (!/^read\/[^/]+$/.test(rawPath)) return;
+
+      const path = toNovelPathWithSlash(rawPath);
+      if (seen.has(path)) return;
 
       const image = link.find('img').first();
       if (!image.length) return;
@@ -297,7 +362,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
 
   private extractChaptersFromHtml(
     html: string,
-    novelPath: string,
+    cleanNovelPath: string,
     byNumber: Map<number, Plugin.ChapterItem>,
   ): { added: number; maxChapterNum: number; declaredTotal: number } {
     const $ = loadCheerio(html);
@@ -310,11 +375,11 @@ class NovelNicePlugin implements Plugin.PluginBase {
     let added = 0;
     let maxChapterNum = 0;
 
-    $('a[href*="/chapter-"], a[href*="' + novelPath + '/"]').each(
+    $('a[href*="/chapter-"], a[href*="' + cleanNovelPath + '/"]').each(
       (_, element) => {
         const link = $(element);
         const hrefPath = toPath(link.attr('href') || '');
-        if (!hrefPath.startsWith(novelPath + '/')) return;
+        if (!hrefPath.startsWith(cleanNovelPath + '/')) return;
 
         const numFromPath = parseChapterNumber(hrefPath);
         const rawCandidate =
@@ -342,7 +407,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
           added++;
         } else {
           if (
-            existing.path === `${novelPath}/chapter-${chapterNumber}` &&
+            existing.path === `${cleanNovelPath}/chapter-${chapterNumber}` &&
             hrefPath !== existing.path
           ) {
             existing.path = hrefPath;
@@ -361,8 +426,9 @@ class NovelNicePlugin implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const path = toPath(novelPath);
-    const url = SITE + path;
+    const cleanPath = toPath(novelPath);
+    const path = toNovelPathWithSlash(cleanPath);
+    const url = SITE + cleanPath;
     const html = await this.fetchHtml(url);
     const $ = loadCheerio(html);
     const jsonLd = extractJsonLdBook($);
@@ -380,23 +446,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
       jsonLd.image || $('meta[property="og:image"]').attr('content'),
     );
 
-    let authors = $('a[href^="/novel-author/"], a[href^="/author/"]')
-      .map((_, element) => clean($(element).text()))
-      .get()
-      .filter(Boolean);
-
-    if (!authors.length && jsonLd.author) {
-      authors = [jsonLd.author];
-    }
-
-    if (!authors.length) {
-      const authorLabelMatch = clean($('main').text()).match(
-        /\bAuthor\s*:\s*([A-Za-z0-9_.'\-\s]+?)(?=\s+(?:Status|Chapters|Rating|Views|Genre|Synopsis)\b|$)/i,
-      );
-      if (authorLabelMatch?.[1]) {
-        authors = [clean(authorLabelMatch[1])];
-      }
-    }
+    const author = extractNovelAuthor($, html, jsonLd);
 
     const genres = $('a[href^="/novel-genre/"], a[href^="/genre/"]')
       .map((_, element) => clean($(element).text()))
@@ -406,7 +456,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
     const status = extractNovelStatus($, html);
 
     const byNumber = new Map<number, Plugin.ChapterItem>();
-    const firstPage = this.extractChaptersFromHtml(html, path, byNumber);
+    const firstPage = this.extractChaptersFromHtml(html, cleanPath, byNumber);
 
     let totalTarget = Math.max(
       firstPage.declaredTotal,
@@ -418,7 +468,11 @@ class NovelNicePlugin implements Plugin.PluginBase {
       for (let page = 2; page <= maxPages; page++) {
         try {
           const pageHtml = await this.fetchHtml(`${url}?page=${page}`);
-          const res = this.extractChaptersFromHtml(pageHtml, path, byNumber);
+          const res = this.extractChaptersFromHtml(
+            pageHtml,
+            cleanPath,
+            byNumber,
+          );
           totalTarget = Math.max(
             totalTarget,
             res.declaredTotal,
@@ -437,7 +491,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
       if (!byNumber.has(number)) {
         byNumber.set(number, {
           name: `Chapter ${number}`,
-          path: `${path}/chapter-${number}`,
+          path: `${cleanPath}/chapter-${number}`,
           chapterNumber: number,
         });
       }
@@ -463,7 +517,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
       path,
       name,
       cover,
-      author: [...new Set(authors)].join(', ') || undefined,
+      author,
       genres: [...new Set(genres)].join(', ') || undefined,
       status,
       summary: summary || undefined,

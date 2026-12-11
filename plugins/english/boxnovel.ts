@@ -24,6 +24,11 @@ const toPath = (value: string): string => {
   }
 };
 
+const toNovelPathWithSlash = (value: string): string => {
+  const cleanPath = toPath(value);
+  return cleanPath ? `${cleanPath}/` : '';
+};
+
 const absoluteUrl = (value?: string): string | undefined => {
   if (!value) return undefined;
   try {
@@ -170,7 +175,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.7';
+  version = '2.4.8';
 
   filters = {
     genre: {
@@ -247,8 +252,11 @@ class BoxNovelPlugin implements Plugin.PluginBase {
 
     $('a[href^="/read/"]').each((_, element) => {
       const link = $(element);
-      const path = toPath(link.attr('href') || '');
-      if (!/^read\/[^/]+$/.test(path) || seen.has(path)) return;
+      const rawPath = toPath(link.attr('href') || '');
+      if (!/^read\/[^/]+$/.test(rawPath)) return;
+
+      const path = toNovelPathWithSlash(rawPath);
+      if (seen.has(path)) return;
 
       const image = link.find('img').first();
       if (!image.length) return;
@@ -297,7 +305,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
 
   private extractChaptersFromHtml(
     html: string,
-    novelPath: string,
+    cleanNovelPath: string,
     byNumber: Map<number, Plugin.ChapterItem>,
   ): { added: number; maxChapterNum: number; declaredTotal: number } {
     const $ = loadCheerio(html);
@@ -310,11 +318,11 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     let added = 0;
     let maxChapterNum = 0;
 
-    $('a[href*="/chapter-"], a[href*="' + novelPath + '/"]').each(
+    $('a[href*="/chapter-"], a[href*="' + cleanNovelPath + '/"]').each(
       (_, element) => {
         const link = $(element);
         const hrefPath = toPath(link.attr('href') || '');
-        if (!hrefPath.startsWith(novelPath + '/')) return;
+        if (!hrefPath.startsWith(cleanNovelPath + '/')) return;
 
         const numFromPath = parseChapterNumber(hrefPath);
         const rawCandidate =
@@ -342,7 +350,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
           added++;
         } else {
           if (
-            existing.path === `${novelPath}/chapter-${chapterNumber}` &&
+            existing.path === `${cleanNovelPath}/chapter-${chapterNumber}` &&
             hrefPath !== existing.path
           ) {
             existing.path = hrefPath;
@@ -361,8 +369,9 @@ class BoxNovelPlugin implements Plugin.PluginBase {
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
-    const path = toPath(novelPath);
-    const url = SITE + path;
+    const cleanPath = toPath(novelPath);
+    const path = toNovelPathWithSlash(cleanPath);
+    const url = SITE + cleanPath;
     const html = await this.fetchHtml(url);
     const $ = loadCheerio(html);
     const jsonLd = extractJsonLdBook($);
@@ -406,7 +415,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     const status = extractNovelStatus($, html);
 
     const byNumber = new Map<number, Plugin.ChapterItem>();
-    const firstPage = this.extractChaptersFromHtml(html, path, byNumber);
+    const firstPage = this.extractChaptersFromHtml(html, cleanPath, byNumber);
 
     let totalTarget = Math.max(
       firstPage.declaredTotal,
@@ -418,7 +427,11 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       for (let page = 2; page <= maxPages; page++) {
         try {
           const pageHtml = await this.fetchHtml(`${url}?page=${page}`);
-          const res = this.extractChaptersFromHtml(pageHtml, path, byNumber);
+          const res = this.extractChaptersFromHtml(
+            pageHtml,
+            cleanPath,
+            byNumber,
+          );
           totalTarget = Math.max(
             totalTarget,
             res.declaredTotal,
@@ -437,7 +450,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       if (!byNumber.has(number)) {
         byNumber.set(number, {
           name: `Chapter ${number}`,
-          path: `${path}/chapter-${number}`,
+          path: `${cleanPath}/chapter-${number}`,
           chapterNumber: number,
         });
       }
