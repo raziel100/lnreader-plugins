@@ -60,7 +60,6 @@ const sanitizeChapterTitle = (
   if (!cleaned || UI_ACTION_TITLE_RE.test(cleaned)) {
     return `Chapter ${chapterNumber}`;
   }
-  // Remove duplicacao do tipo "Chapter 197 - Chapter 197: Titulo"
   const dupPrefixRe = new RegExp(
     `^chapter\\s+${chapterNumber}\\s*[-–—:|]\\s*chapter\\s+${chapterNumber}\\s*[:–—-]?\\s*`,
     'i',
@@ -74,12 +73,104 @@ const sanitizeChapterTitle = (
   return cleaned;
 };
 
+const extractJsonLdBook = (
+  $: ReturnType<typeof loadCheerio>,
+): { author?: string; name?: string; image?: string } => {
+  let author: string | undefined;
+  let name: string | undefined;
+  let image: string | undefined;
+
+  $('script[type="application/ld+json"]').each((_, el) => {
+    const raw = $(el).html();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (item?.['@type'] === 'Book') {
+          if (!name && typeof item.name === 'string') {
+            name = clean(item.name);
+          }
+          if (!image && typeof item.image === 'string') {
+            image = item.image;
+          }
+          if (!author && item.author) {
+            const authorList = Array.isArray(item.author)
+              ? item.author
+              : [item.author];
+            const names = authorList
+              .map((a: unknown) =>
+                typeof a === 'string'
+                  ? clean(a)
+                  : clean((a as { name?: unknown })?.name),
+              )
+              .filter(Boolean);
+            if (names.length) {
+              author = [...new Set(names)].join(', ');
+            }
+          }
+        }
+      }
+    } catch {
+      // ignora JSON-LD malformado
+    }
+  });
+
+  return { author, name, image };
+};
+
+const extractNovelStatus = (
+  $: ReturnType<typeof loadCheerio>,
+  html: string,
+): NovelStatus => {
+  // 1. Tenta extrair status do payload estruturado (com aspas normais ou escapadas)
+  const statusJsonMatch = html.match(
+    /(?:\\)?"status(?:\\)?"\s*:\s*(?:\\)?"([^"\\]+)(?:\\)?"/i,
+  );
+  if (statusJsonMatch?.[1]) {
+    const parsedStatus = statusFrom(statusJsonMatch[1]);
+    if (parsedStatus !== NovelStatus.Unknown) {
+      return parsedStatus;
+    }
+  }
+
+  // 2. Procura o bloco de metadados cujo texto contém "Status" antes de "Similar Novels"
+  const statusCardText = $('main div')
+    .filter((_, el) => {
+      const text = clean($(el).text());
+      return (
+        /\bStatus\b/i.test(text) &&
+        text.length < 60 &&
+        !text.includes('Similar Novels')
+      );
+    })
+    .first()
+    .text();
+
+  if (statusCardText) {
+    const parsedCard = statusFrom(statusCardText);
+    if (parsedCard !== NovelStatus.Unknown) {
+      return parsedCard;
+    }
+  }
+
+  // 3. Fallback no bloco superior da novel antes de "Similar Novels"
+  const headerBlockText = clean(
+    $('main .rounded-lg').first().text() ||
+      $('main').text().split('Similar Novels')[0],
+  );
+  const statusMatch = headerBlockText.match(
+    /\b(Completed|Ongoing|On Hold|Hiatus|Dropped|Cancelled)\b/i,
+  );
+  return statusFrom(statusMatch?.[1] || '');
+};
+
 class BoxNovelPlugin implements Plugin.PluginBase {
   id = 'boxnovel';
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.5';
+  version = '2.4.7';
 
   filters = {
     genre: {
@@ -250,7 +341,6 @@ class BoxNovelPlugin implements Plugin.PluginBase {
           });
           added++;
         } else {
-          // Prioriza o path real extraido do link se o anterior era apenas fallback numerico
           if (
             existing.path === `${novelPath}/chapter-${chapterNumber}` &&
             hrefPath !== existing.path
@@ -275,29 +365,45 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     const url = SITE + path;
     const html = await this.fetchHtml(url);
     const $ = loadCheerio(html);
+    const jsonLd = extractJsonLdBook($);
 
     const name = clean(
       $('main h1').first().text() ||
+        jsonLd.name ||
         $('meta[property="og:title"]').attr('content'),
     ).replace(/\s+[—|-]\s+Read Novel Online Free.*$/i, '');
     if (!name) {
       throw createPluginError(PluginError.NovelNotFound, { url });
     }
 
-    const cover = absoluteUrl($('meta[property="og:image"]').attr('content'));
-    const authors = $('a[href^="/novel-author/"]')
-      .map((_, element) => clean($(element).text()))
-      .get()
-      .filter(Boolean);
-    const genres = $('a[href^="/novel-genre/"]')
+    const cover = absoluteUrl(
+      jsonLd.image || $('meta[property="og:image"]').attr('content'),
+    );
+
+    let authors = $('a[href^="/novel-author/"], a[href^="/author/"]')
       .map((_, element) => clean($(element).text()))
       .get()
       .filter(Boolean);
 
-    const mainText = clean($('main').text());
-    const statusMatch = mainText.match(
-      /\b(Completed|Ongoing|On Hold|Hiatus|Dropped|Cancelled)\b/i,
-    );
+    if (!authors.length && jsonLd.author) {
+      authors = [jsonLd.author];
+    }
+
+    if (!authors.length) {
+      const authorLabelMatch = clean($('main').text()).match(
+        /\bAuthor\s*:\s*([A-Za-z0-9_.'\-\s]+?)(?=\s+(?:Status|Chapters|Rating|Views|Genre|Synopsis)\b|$)/i,
+      );
+      if (authorLabelMatch?.[1]) {
+        authors = [clean(authorLabelMatch[1])];
+      }
+    }
+
+    const genres = $('a[href^="/novel-genre/"], a[href^="/genre/"]')
+      .map((_, element) => clean($(element).text()))
+      .get()
+      .filter(Boolean);
+
+    const status = extractNovelStatus($, html);
 
     const byNumber = new Map<number, Plugin.ChapterItem>();
     const firstPage = this.extractChaptersFromHtml(html, path, byNumber);
@@ -359,7 +465,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       cover,
       author: [...new Set(authors)].join(', ') || undefined,
       genres: [...new Set(genres)].join(', ') || undefined,
-      status: statusFrom(statusMatch?.[1] || ''),
+      status,
       summary: summary || undefined,
       chapters,
     };
