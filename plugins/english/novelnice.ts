@@ -13,6 +13,10 @@ const SITE = 'https://novelnice.com/';
 
 const clean = (value: unknown): string =>
   String(value ?? '')
+    .replace(/\\u003c/gi, '<')
+    .replace(/\\u003e/gi, '>')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\"/g, '"')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -78,21 +82,47 @@ const sanitizeChapterTitle = (
   return cleaned;
 };
 
+const extractAuthorsFromUnknown = (input: unknown): string[] => {
+  if (!input) return [];
+  if (typeof input === 'string') {
+    const val = clean(input);
+    return val ? [val] : [];
+  }
+  if (Array.isArray(input)) {
+    return input.flatMap(item => extractAuthorsFromUnknown(item));
+  }
+  if (typeof input === 'object') {
+    const obj = input as Record<string, unknown>;
+    if (typeof obj.name === 'string' && clean(obj.name)) {
+      return [clean(obj.name)];
+    }
+    if (obj.author) {
+      return extractAuthorsFromUnknown(obj.author);
+    }
+  }
+  return [];
+};
+
 const extractJsonLdBook = (
   $: ReturnType<typeof loadCheerio>,
+  html: string,
 ): { author?: string; name?: string; image?: string } => {
   let author: string | undefined;
   let name: string | undefined;
   let image: string | undefined;
 
-  $('script[type="application/ld+json"]').each((_, el) => {
-    const raw = $(el).html();
+  const tryParseJsonText = (raw: string | undefined | null) => {
     if (!raw) return;
+    const normalized = raw
+      .replace(/\\u003c/gi, '<')
+      .replace(/\\u003e/gi, '>')
+      .replace(/\\u0026/gi, '&')
+      .trim();
     try {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(normalized);
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
-        if (item?.['@type'] === 'Book') {
+        if (item && typeof item === 'object' && item['@type'] === 'Book') {
           if (!name && typeof item.name === 'string') {
             name = clean(item.name);
           }
@@ -100,16 +130,7 @@ const extractJsonLdBook = (
             image = item.image;
           }
           if (!author && item.author) {
-            const authorList = Array.isArray(item.author)
-              ? item.author
-              : [item.author];
-            const names = authorList
-              .map((a: unknown) =>
-                typeof a === 'string'
-                  ? clean(a)
-                  : clean((a as { name?: unknown })?.name),
-              )
-              .filter(Boolean);
+            const names = extractAuthorsFromUnknown(item.author);
             if (names.length) {
               author = [...new Set(names)].join(', ');
             }
@@ -117,9 +138,29 @@ const extractJsonLdBook = (
         }
       }
     } catch {
-      // ignora JSON-LD malformado
+      // ignora JSON malformado
     }
+  };
+
+  $('script[type="application/ld+json"]').each((_, el) => {
+    tryParseJsonText($(el).html());
   });
+
+  if (!author) {
+    const bookBlockMatch = html.match(
+      /{[^{}]*(?:\\)?"@type(?:\\)?"\s*:\s*(?:\\)?"Book(?:\\)?"[\s\S]*?(?:\\)?"author(?:\\)?"\s*:\s*(\[[\s\S]*?\]|\{[\s\S]*?\}|"(?:\\"|[^"])*")/i,
+    );
+    if (bookBlockMatch?.[1]) {
+      const candidateJson = bookBlockMatch[1].replace(/\\"/g, '"');
+      tryParseJsonText(candidateJson);
+      if (!author) {
+        const nameMatch = candidateJson.match(/"name"\s*:\s*"([^"]+)"/i);
+        if (nameMatch?.[1]) {
+          author = clean(nameMatch[1]);
+        }
+      }
+    }
+  }
 
   return { author, name, image };
 };
@@ -130,7 +171,7 @@ const extractNovelAuthor = (
   jsonLd: { author?: string },
 ): string | undefined => {
   // 1. Links diretos de autor no DOM
-  const domAuthors = $('a[href^="/novel-author/"], a[href^="/author/"]')
+  const domAuthors = $('a[href*="/novel-author/"], a[href*="/author/"]')
     .map((_, element) => clean($(element).text()))
     .get()
     .filter(Boolean);
@@ -138,17 +179,17 @@ const extractNovelAuthor = (
     return [...new Set(domAuthors)].join(', ');
   }
 
-  // 2. JSON-LD (application/ld+json)
+  // 2. JSON-LD / payload estruturado da novel
   if (jsonLd.author) {
     return jsonLd.author;
   }
 
   // 3. Bloco de DOM que contem o rotulo "Author:" dentro de main
   let blockAuthor: string | undefined;
-  $('main span, main div, main p').each((_, el) => {
+  $('main span, main div, main p, main li').each((_, el) => {
     if (blockAuthor) return;
     const text = clean($(el).text());
-    if (/^Author\s*:/i.test(text) && text.length < 120) {
+    if (/^Author\s*:/i.test(text) && text.length < 140) {
       const extracted = clean(text.replace(/^Author\s*:/i, ''));
       if (extracted) {
         blockAuthor = extracted;
@@ -232,7 +273,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.9';
+  version = '2.4.3';
 
   filters = {
     genre: {
@@ -431,7 +472,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
     const url = SITE + cleanPath;
     const html = await this.fetchHtml(url);
     const $ = loadCheerio(html);
-    const jsonLd = extractJsonLdBook($);
+    const jsonLd = extractJsonLdBook($, html);
 
     const name = clean(
       $('main h1').first().text() ||
