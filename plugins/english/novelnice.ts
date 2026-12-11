@@ -273,7 +273,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.3';
+  version = '2.5.0';
 
   filters = {
     genre: {

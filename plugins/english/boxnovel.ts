@@ -273,7 +273,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.3';
+  version = '2.5.0';
 
   filters = {
     genre: {
