@@ -16,6 +16,8 @@ const clean = (value: unknown): string =>
     .replace(/\\u003c/gi, '<')
     .replace(/\\u003e/gi, '>')
     .replace(/\\u0026/gi, '&')
+    .replace(/&#x27;/gi, "'")
+    .replace(/&quot;/gi, '"')
     .replace(/\\"/g, '"')
     .replace(/\s+/g, ' ')
     .trim();
@@ -61,25 +63,95 @@ const parseChapterNumber = (textOrPath: string): number | undefined => {
 const UI_ACTION_TITLE_RE =
   /^(start reading|continue reading|read now|latest chapter|next chapter|prev(?:ious)? chapter)$/i;
 
+const isBareChapterLabel = (text: string, chapterNumber: number): boolean => {
+  const normalized = clean(text)
+    .replace(/\([^)]*\)/g, '')
+    .trim()
+    .toLowerCase();
+  return !normalized || normalized === `chapter ${chapterNumber}`;
+};
+
+const hasDescriptiveTitle = (name: string, chapterNumber: number): boolean => {
+  const cleaned = clean(name);
+  if (!cleaned) return false;
+  if (isBareChapterLabel(cleaned, chapterNumber)) return false;
+  const lower = cleaned.toLowerCase();
+  const prefix = `chapter ${chapterNumber}`;
+  if (lower === prefix) return false;
+  if (lower.startsWith(prefix)) {
+    const rest = cleaned.slice(prefix.length).trim();
+    return Boolean(rest && !/^\([^)]*\)$/.test(rest));
+  }
+  return true;
+};
+
+const startsWithChapterPrefix = (
+  text: string,
+  chapterNumber: number,
+): boolean => {
+  const lower = clean(text).toLowerCase();
+  const prefix = `chapter ${chapterNumber}`;
+  if (!lower.startsWith(prefix)) return false;
+  const nextChar = lower.charAt(prefix.length);
+  return (
+    nextChar === '' ||
+    nextChar === ' ' ||
+    nextChar === ':' ||
+    nextChar === '-' ||
+    nextChar === '–' ||
+    nextChar === '—' ||
+    nextChar === '('
+  );
+};
+
+const stripDuplicateChapterPrefix = (
+  text: string,
+  chapterNumber: number,
+): string => {
+  const lower = text.toLowerCase();
+  const prefix = `chapter ${chapterNumber}`;
+  if (!lower.startsWith(prefix)) return text;
+
+  const afterFirst = text.slice(prefix.length).replace(/^\s*[-–—:|]\s*/, '');
+  if (!afterFirst.toLowerCase().startsWith(prefix)) return text;
+
+  const afterSecond = afterFirst
+    .slice(prefix.length)
+    .replace(/^\s*[:–—-]\s*/, '')
+    .trim();
+  return afterSecond
+    ? `Chapter ${chapterNumber}: ${afterSecond}`
+    : `Chapter ${chapterNumber}`;
+};
+
 const sanitizeChapterTitle = (
   rawTitle: string,
   chapterNumber: number,
+  altTitle?: string,
 ): string => {
-  let cleaned = clean(rawTitle);
-  if (!cleaned || UI_ACTION_TITLE_RE.test(cleaned)) {
-    return `Chapter ${chapterNumber}`;
-  }
-  const dupPrefixRe = new RegExp(
-    `^chapter\\s+${chapterNumber}\\s*[-–—:|]\\s*chapter\\s+${chapterNumber}\\s*[:–—-]?\\s*`,
-    'i',
-  );
-  if (dupPrefixRe.test(cleaned)) {
-    const rest = cleaned.replace(dupPrefixRe, '').trim();
-    cleaned = rest
-      ? `Chapter ${chapterNumber}: ${rest}`
+  const normalizeSingle = (candidate: string): string => {
+    const cleaned = clean(candidate);
+    if (!cleaned || UI_ACTION_TITLE_RE.test(cleaned)) {
+      return '';
+    }
+    return stripDuplicateChapterPrefix(cleaned, chapterNumber);
+  };
+
+  const cleanPrimary = normalizeSingle(rawTitle);
+  const cleanSecondary = normalizeSingle(altTitle ?? '');
+  const baseLabel =
+    cleanPrimary && isBareChapterLabel(cleanPrimary, chapterNumber)
+      ? cleanPrimary
       : `Chapter ${chapterNumber}`;
+
+  if (cleanSecondary && cleanSecondary !== cleanPrimary) {
+    if (startsWithChapterPrefix(cleanSecondary, chapterNumber)) {
+      return cleanSecondary;
+    }
+    return `${baseLabel} - ${cleanSecondary}`;
   }
-  return cleaned;
+
+  return cleanPrimary || `Chapter ${chapterNumber}`;
 };
 
 const extractAuthorsFromUnknown = (input: unknown): string[] => {
@@ -148,7 +220,7 @@ const extractJsonLdBook = (
 
   if (!author) {
     const bookBlockMatch = html.match(
-      /{[^{}]*(?:\\)?"@type(?:\\)?"\s*:\s*(?:\\)?"Book(?:\\)?"[\s\S]*?(?:\\)?"author(?:\\)?"\s*:\s*(\[[\s\S]*?\]|\{[\s\S]*?\}|"(?:\\"|[^"])*")/i,
+      /{[^{}]*"@type"\s*:\s*"Book"[\s\S]*?"author"\s*:\s*(\[[\s\S]*?\]|{[\s\S]*?}|"(?:\\"|[^"])*")/i,
     );
     if (bookBlockMatch?.[1]) {
       const candidateJson = bookBlockMatch[1].replace(/\\"/g, '"');
@@ -170,7 +242,6 @@ const extractNovelAuthor = (
   html: string,
   jsonLd: { author?: string },
 ): string | undefined => {
-  // 1. Links diretos de autor no DOM
   const domAuthors = $('a[href*="/novel-author/"], a[href*="/author/"]')
     .map((_, element) => clean($(element).text()))
     .get()
@@ -179,12 +250,10 @@ const extractNovelAuthor = (
     return [...new Set(domAuthors)].join(', ');
   }
 
-  // 2. JSON-LD / payload estruturado da novel
   if (jsonLd.author) {
     return jsonLd.author;
   }
 
-  // 3. Bloco de DOM que contem o rotulo "Author:" dentro de main
   let blockAuthor: string | undefined;
   $('main span, main div, main p, main li').each((_, el) => {
     if (blockAuthor) return;
@@ -200,16 +269,15 @@ const extractNovelAuthor = (
     return blockAuthor;
   }
 
-  // 4. Payload serializado do Next.js (aspas normais ou escapadas)
-  const payloadMatch = html.match(
-    /(?:\\)?"author(?:\\)?"\s*:\s*(?:\[\s*\{\s*(?:\\)?"@type(?:\\)?"\s*:\s*(?:\\)?"Person(?:\\)?"\s*,\s*)?(?:\\)?"name(?:\\)?"\s*:\s*(?:\\)?"([^"\\]+)(?:\\)?"/i,
+  const unescaped = html.replace(/\\"/g, '"');
+  const payloadMatch = unescaped.match(
+    /"author"\s*:\s*(?:\[\s*{\s*"@type"\s*:\s*"Person"\s*,\s*)?"name"\s*:\s*"([^"]+)"/i,
   );
   if (payloadMatch?.[1]) {
     const parsed = clean(payloadMatch[1]);
     if (parsed) return parsed;
   }
 
-  // 5. Fallback no texto linear antes de Similar Novels
   const headerText = clean($('main').text().split('Similar Novels')[0]);
   const labelMatch = headerText.match(
     /\bAuthor\s*:\s*(.+?)(?=\s+(?:Status|Chapters|Rating|Views|Genre|Synopsis|Start Reading)\b|$)/i,
@@ -226,10 +294,8 @@ const extractNovelStatus = (
   $: ReturnType<typeof loadCheerio>,
   html: string,
 ): NovelStatus => {
-  // 1. Payload estruturado (aspas normais ou escapadas)
-  const statusJsonMatch = html.match(
-    /(?:\\)?"status(?:\\)?"\s*:\s*(?:\\)?"([^"\\]+)(?:\\)?"/i,
-  );
+  const unescaped = html.replace(/\\"/g, '"');
+  const statusJsonMatch = unescaped.match(/"status"\s*:\s*"([^"]+)"/i);
   if (statusJsonMatch?.[1]) {
     const parsedStatus = statusFrom(statusJsonMatch[1]);
     if (parsedStatus !== NovelStatus.Unknown) {
@@ -237,7 +303,6 @@ const extractNovelStatus = (
     }
   }
 
-  // 2. Bloco de metadados com rotulo "Status" antes de "Similar Novels"
   const statusCardText = $('main div')
     .filter((_, el) => {
       const text = clean($(el).text());
@@ -257,7 +322,6 @@ const extractNovelStatus = (
     }
   }
 
-  // 3. Fallback no bloco superior da novel antes de "Similar Novels"
   const headerBlockText = clean(
     $('main .rounded-lg').first().text() ||
       $('main').text().split('Similar Novels')[0],
@@ -268,12 +332,20 @@ const extractNovelStatus = (
   return statusFrom(statusMatch?.[1] || '');
 };
 
+type ApiChapterEntry = {
+  chapterNumber?: number;
+  title?: string;
+  titleExtend?: string | null;
+  slug?: string;
+  publishedAt?: string;
+};
+
 class NovelNicePlugin implements Plugin.PluginBase {
   id = 'novelnice';
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.8';
+  version = '2.4.10';
 
   filters = {
     genre: {
@@ -343,6 +415,79 @@ class NovelNicePlugin implements Plugin.PluginBase {
     return response.text();
   }
 
+  private async fetchChaptersApiPage(
+    slug: string,
+    page: number,
+    limit: number,
+    sort: 'asc' | 'desc',
+  ): Promise<{ chapters: ApiChapterEntry[]; total: number }> {
+    const params = new URLSearchParams({
+      page: String(page),
+      limit: String(limit),
+      sort,
+    });
+    const url = `${SITE}api/novels/${encodeURIComponent(slug)}/chapters?${params.toString()}`;
+    const response = await fetchApi(url, {
+      headers: {
+        Accept: 'application/json,text/plain,*/*',
+        Referer: `${SITE}read/${slug}`,
+      },
+    });
+    checkResponse(response);
+    const data = (await response.json()) as {
+      chapters?: ApiChapterEntry[];
+      total?: number;
+    };
+    return {
+      chapters: Array.isArray(data?.chapters) ? data.chapters : [],
+      total: Number(data?.total ?? 0),
+    };
+  }
+
+  private upsertChapterEntry(
+    cleanNovelPath: string,
+    byNumber: Map<number, Plugin.ChapterItem>,
+    chapterNumber: number,
+    primaryTitle: string,
+    altTitle?: string,
+    slugOrPath?: string,
+  ) {
+    if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
+
+    const resolvedPath = slugOrPath
+      ? toPath(slugOrPath).includes('/')
+        ? toPath(slugOrPath)
+        : `${cleanNovelPath}/${toPath(slugOrPath)}`
+      : `${cleanNovelPath}/chapter-${chapterNumber}`;
+
+    const name = sanitizeChapterTitle(primaryTitle, chapterNumber, altTitle);
+    const existing = byNumber.get(chapterNumber);
+
+    if (!existing) {
+      byNumber.set(chapterNumber, {
+        name,
+        path: resolvedPath,
+        chapterNumber,
+      });
+    } else {
+      if (
+        existing.path === `${cleanNovelPath}/chapter-${chapterNumber}` &&
+        resolvedPath !== existing.path
+      ) {
+        existing.path = resolvedPath;
+      }
+      const existingHasTitle = hasDescriptiveTitle(
+        existing.name,
+        chapterNumber,
+      );
+      const candidateHasTitle = hasDescriptiveTitle(name, chapterNumber);
+
+      if (!existingHasTitle && candidateHasTitle) {
+        existing.name = name;
+      }
+    }
+  }
+
   private parseNovelCards(html: string): Plugin.NovelItem[] {
     const $ = loadCheerio(html);
     const novels: Plugin.NovelItem[] = [];
@@ -405,7 +550,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
     html: string,
     cleanNovelPath: string,
     byNumber: Map<number, Plugin.ChapterItem>,
-  ): { added: number; maxChapterNum: number; declaredTotal: number } {
+  ): { maxChapterNum: number; declaredTotal: number } {
     const $ = loadCheerio(html);
     const mainText = clean($('main').text());
     const chapterCountMatch = mainText.match(/([\d,]+)\s+Chapters?\b/i);
@@ -413,61 +558,121 @@ class NovelNicePlugin implements Plugin.PluginBase {
       ? Number(chapterCountMatch[1].replace(/,/g, ''))
       : 0;
 
-    let added = 0;
     let maxChapterNum = 0;
 
-    $('a[href*="/chapter-"], a[href*="' + cleanNovelPath + '/"]').each(
-      (_, element) => {
-        const link = $(element);
-        const hrefPath = toPath(link.attr('href') || '');
-        if (!hrefPath.startsWith(cleanNovelPath + '/')) return;
+    const altTitleByChapter = new Map<number, string>();
+    const altTitleBySlug = new Map<string, string>();
+    const chapterLinkSelector = `a[href*="/chapter-"], a[href*="${cleanNovelPath}/"]`;
 
-        const numFromPath = parseChapterNumber(hrefPath);
-        const rawCandidate =
-          link.attr('title') ||
-          link
-            .find('[class*="title"], [class*="chapter"], span, p')
-            .first()
-            .text() ||
-          link.text();
-        const numFromTitle = parseChapterNumber(rawCandidate);
-        const chapterNumber = numFromPath ?? numFromTitle;
+    $(chapterLinkSelector).each((_, element) => {
+      const link = $(element);
+      const hrefPath = toPath(link.attr('href') || '');
+      if (!hrefPath.startsWith(`${cleanNovelPath}/`)) return;
 
-        if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
-        maxChapterNum = Math.max(maxChapterNum, chapterNumber);
+      const numFromPath = parseChapterNumber(hrefPath);
+      const paragraphs = link
+        .find('p')
+        .map((__, pEl) => clean($(pEl).text()))
+        .get()
+        .filter(Boolean);
 
-        const name = sanitizeChapterTitle(rawCandidate, chapterNumber);
-        const existing = byNumber.get(chapterNumber);
+      const altFromParagraphs =
+        paragraphs.length >= 2
+          ? paragraphs[1]
+          : paragraphs.length === 1 &&
+              numFromPath &&
+              !isBareChapterLabel(paragraphs[0], numFromPath)
+            ? paragraphs[0]
+            : undefined;
 
-        if (!existing) {
-          byNumber.set(chapterNumber, {
-            name,
-            path: hrefPath,
-            chapterNumber,
-          });
-          added++;
-        } else {
-          if (
-            existing.path === `${cleanNovelPath}/chapter-${chapterNumber}` &&
-            hrefPath !== existing.path
-          ) {
-            existing.path = hrefPath;
-          }
-          if (
-            existing.name === `Chapter ${chapterNumber}` &&
-            name !== `Chapter ${chapterNumber}`
-          ) {
-            existing.name = name;
+      if (altFromParagraphs) {
+        altTitleBySlug.set(hrefPath, altFromParagraphs);
+        if (numFromPath) {
+          altTitleByChapter.set(numFromPath, altFromParagraphs);
+        }
+      }
+    });
+
+    const nextPayload = html.replace(/\\"/g, '"');
+    const initialChaptersMatch = nextPayload.match(
+      /"initialChapters"\s*:\s*(\[[\s\S]*?\])(?:,|\})/,
+    );
+    if (initialChaptersMatch?.[1]) {
+      try {
+        const parsedChapters = JSON.parse(initialChaptersMatch[1]);
+        if (Array.isArray(parsedChapters)) {
+          for (const item of parsedChapters as ApiChapterEntry[]) {
+            if (item && typeof item === 'object') {
+              const chNum = Number(item.chapterNumber);
+              if (!Number.isFinite(chNum)) continue;
+              maxChapterNum = Math.max(maxChapterNum, chNum);
+              const extTitle = clean(item.titleExtend || '');
+              const baseTitle = clean(item.title || `Chapter ${chNum}`);
+              if (extTitle && !altTitleByChapter.has(chNum)) {
+                altTitleByChapter.set(chNum, extTitle);
+              }
+              this.upsertChapterEntry(
+                cleanNovelPath,
+                byNumber,
+                chNum,
+                baseTitle,
+                extTitle || undefined,
+                item.slug,
+              );
+            }
           }
         }
-      },
-    );
+      } catch {
+        // ignora payload malformado
+      }
+    }
 
-    return { added, maxChapterNum, declaredTotal };
+    $(chapterLinkSelector).each((_, element) => {
+      const link = $(element);
+      const hrefPath = toPath(link.attr('href') || '');
+      if (!hrefPath.startsWith(`${cleanNovelPath}/`)) return;
+
+      const numFromPath = parseChapterNumber(hrefPath);
+      const paragraphs = link
+        .find('p')
+        .map((__, pEl) => clean($(pEl).text()))
+        .get()
+        .filter(Boolean);
+
+      const primaryTitle =
+        link.attr('title') ||
+        paragraphs[0] ||
+        link
+          .find('[class*="title"], [class*="chapter"], span')
+          .first()
+          .text() ||
+        link.text();
+
+      const numFromTitle = parseChapterNumber(primaryTitle);
+      const chapterNumber = numFromPath ?? numFromTitle;
+
+      if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
+      maxChapterNum = Math.max(maxChapterNum, chapterNumber);
+
+      const altTitle =
+        altTitleBySlug.get(hrefPath) || altTitleByChapter.get(chapterNumber);
+
+      this.upsertChapterEntry(
+        cleanNovelPath,
+        byNumber,
+        chapterNumber,
+        primaryTitle,
+        altTitle,
+        hrefPath,
+      );
+    });
+
+    return { maxChapterNum, declaredTotal };
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const cleanPath = toPath(novelPath);
+    const slug = cleanPath.replace(/^read\//i, '').replace(/\/+$/g, '');
     const path = toNovelPathWithSlash(cleanPath);
     const url = SITE + cleanPath;
     const html = await this.fetchHtml(url);
@@ -504,25 +709,44 @@ class NovelNicePlugin implements Plugin.PluginBase {
       firstPage.maxChapterNum,
     );
 
-    if (totalTarget > byNumber.size || byNumber.size >= 100) {
-      const maxPages = Math.max(2, Math.ceil((totalTarget || 1000) / 50));
-      for (let page = 2; page <= maxPages; page++) {
+    if (slug && (totalTarget > byNumber.size || byNumber.size >= 50)) {
+      const limit = 100;
+      const estimatedTotal = totalTarget || 1000;
+      const totalPages = Math.max(1, Math.ceil(estimatedTotal / limit));
+      let consecutiveErrors = 0;
+
+      for (let page = 1; page <= totalPages; page++) {
         try {
-          const pageHtml = await this.fetchHtml(`${url}?page=${page}`);
-          const res = this.extractChaptersFromHtml(
-            pageHtml,
-            cleanPath,
-            byNumber,
+          const apiPage = await this.fetchChaptersApiPage(
+            slug,
+            page,
+            limit,
+            'asc',
           );
-          totalTarget = Math.max(
-            totalTarget,
-            res.declaredTotal,
-            res.maxChapterNum,
-          );
-          if (res.added === 0) break;
-          if (totalTarget > 0 && byNumber.size >= totalTarget) break;
+          consecutiveErrors = 0;
+          if (apiPage.total > 0) {
+            totalTarget = Math.max(totalTarget, apiPage.total);
+          }
+          if (!apiPage.chapters.length) {
+            break;
+          }
+          for (const item of apiPage.chapters) {
+            const chNum = Number(item.chapterNumber);
+            if (!Number.isFinite(chNum)) continue;
+            const baseTitle = clean(item.title || `Chapter ${chNum}`);
+            const extTitle = clean(item.titleExtend || '') || undefined;
+            this.upsertChapterEntry(
+              cleanPath,
+              byNumber,
+              chNum,
+              baseTitle,
+              extTitle,
+              item.slug,
+            );
+          }
         } catch {
-          break;
+          consecutiveErrors++;
+          if (consecutiveErrors >= 2) break;
         }
       }
     }
