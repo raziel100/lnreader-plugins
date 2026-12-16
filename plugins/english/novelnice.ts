@@ -60,6 +60,30 @@ const parseChapterNumber = (textOrPath: string): number | undefined => {
   return Number.isFinite(num) ? num : undefined;
 };
 
+const formatLocalDate = (date: Date): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const formatReleaseTime = (value?: string | null): string | undefined => {
+  const raw = clean(value);
+  if (!raw) return undefined;
+
+  const dateOnlyMatch = raw.match(/^(\d{4}-\d{2}-\d{2})$/);
+  if (dateOnlyMatch) {
+    return dateOnlyMatch[1];
+  }
+
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    return formatLocalDate(parsed);
+  }
+
+  return raw;
+};
+
 const UI_ACTION_TITLE_RE =
   /^(start reading|continue reading|read now|latest chapter|next chapter|prev(?:ious)? chapter)$/i;
 
@@ -345,7 +369,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
   name = 'Novel Nice';
   icon = 'src/en/novelnice/icon.png';
   site = SITE;
-  version = '2.4.11';
+  version = '2.4.12';
 
   filters = {
     genre: {
@@ -451,6 +475,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
     primaryTitle: string,
     altTitle?: string,
     slugOrPath?: string,
+    releaseTime?: string,
   ) {
     if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
 
@@ -461,6 +486,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
       : `${cleanNovelPath}/chapter-${chapterNumber}`;
 
     const name = sanitizeChapterTitle(primaryTitle, chapterNumber, altTitle);
+    const normalizedReleaseTime = formatReleaseTime(releaseTime);
     const existing = byNumber.get(chapterNumber);
 
     if (!existing) {
@@ -468,6 +494,9 @@ class NovelNicePlugin implements Plugin.PluginBase {
         name,
         path: resolvedPath,
         chapterNumber,
+        ...(normalizedReleaseTime
+          ? { releaseTime: normalizedReleaseTime }
+          : {}),
       });
     } else {
       if (
@@ -484,6 +513,14 @@ class NovelNicePlugin implements Plugin.PluginBase {
 
       if (!existingHasTitle && candidateHasTitle) {
         existing.name = name;
+      }
+
+      if (
+        normalizedReleaseTime &&
+        (!existing.releaseTime ||
+          /^\d{4}-\d{2}-\d{2}$/.test(normalizedReleaseTime))
+      ) {
+        existing.releaseTime = normalizedReleaseTime;
       }
     }
   }
@@ -618,6 +655,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
                 baseTitle,
                 extTitle || undefined,
                 item.slug,
+                item.publishedAt,
               );
             }
           }
@@ -654,6 +692,10 @@ class NovelNicePlugin implements Plugin.PluginBase {
       if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
       maxChapterNum = Math.max(maxChapterNum, chapterNumber);
 
+      const domDate = clean(link.children('span').last().text());
+      const releaseTime =
+        domDate && !UI_ACTION_TITLE_RE.test(domDate) ? domDate : undefined;
+
       const altTitle =
         altTitleBySlug.get(hrefPath) || altTitleByChapter.get(chapterNumber);
 
@@ -664,6 +706,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
         primaryTitle,
         altTitle,
         hrefPath,
+        releaseTime,
       );
     });
 
@@ -742,6 +785,7 @@ class NovelNicePlugin implements Plugin.PluginBase {
               baseTitle,
               extTitle,
               item.slug,
+              item.publishedAt,
             );
           }
         } catch {
