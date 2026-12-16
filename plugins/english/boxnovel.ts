@@ -345,7 +345,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.10';
+  version = '2.4.11';
 
   filters = {
     genre: {
@@ -766,13 +766,27 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       (a, b) => (a.chapterNumber || 0) - (b.chapterNumber || 0),
     );
 
-    let summary = clean(
-      $('h3')
-        .filter((_, element) => /synopsis/i.test($(element).text()))
-        .first()
-        .next()
-        .text(),
-    );
+    let summary = '';
+    const synopsisHeading = $('h2, h3')
+      .filter((_, element) => /synopsis/i.test($(element).text()))
+      .first();
+    if (synopsisHeading.length) {
+      const synopsisBlock = synopsisHeading.parent();
+      const fullDiv = synopsisBlock.find('.whitespace-pre-line').first();
+      summary = clean(
+        fullDiv.length ? fullDiv.text() : synopsisHeading.next().text(),
+      );
+    }
+    if (!summary) {
+      const rscSynopsisMatch = html
+        .replace(/\\"/g, '"')
+        .match(
+          /"SynopsisBox"\s*,\s*null\s*,\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"/,
+        );
+      if (rscSynopsisMatch?.[1]) {
+        summary = clean(rscSynopsisMatch[1]);
+      }
+    }
     if (!summary) {
       summary = clean($('meta[name="description"]').attr('content'));
     }
