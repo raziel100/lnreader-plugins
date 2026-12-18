@@ -11,6 +11,21 @@ import {
 
 const SITE = 'https://novelnice.com/';
 
+const MONTHS = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
 const clean = (value: unknown): string =>
   String(value ?? '')
     .replace(/\\u003c/gi, '<')
@@ -59,6 +74,34 @@ const parseChapterNumber = (textOrPath: string): number | undefined => {
   const num = Number(match[1]);
   return Number.isFinite(num) ? num : undefined;
 };
+
+const formatLongDate = (date: Date): string =>
+  `${MONTHS[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
+
+const formatReleaseTime = (value?: string | null): string | undefined => {
+  const raw = clean(value);
+  if (!raw) return undefined;
+
+  const dateOnlyMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const monthIndex = Number(dateOnlyMatch[2]) - 1;
+    const day = Number(dateOnlyMatch[3]);
+    if (monthIndex >= 0 && monthIndex < 12 && day >= 1 && day <= 31) {
+      return `${MONTHS[monthIndex]} ${day}, ${year}`;
+    }
+  }
+
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    return formatLongDate(parsed);
+  }
+
+  return raw;
+};
+
+const isFormattedLongDate = (value?: string): boolean =>
+  Boolean(value && /^[A-Z][a-z]+ \d{1,2}, \d{4}$/.test(value));
 
 const UI_ACTION_TITLE_RE =
   /^(start reading|continue reading|read now|latest chapter|next chapter|prev(?:ious)? chapter)$/i;
@@ -345,7 +388,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
   name = 'BoxNovel';
   icon = 'src/en/boxnovel/icon.png';
   site = SITE;
-  version = '2.4.13';
+  version = '2.4.14';
 
   filters = {
     genre: {
@@ -451,6 +494,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
     primaryTitle: string,
     altTitle?: string,
     slugOrPath?: string,
+    releaseTime?: string,
   ) {
     if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
 
@@ -461,6 +505,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       : `${cleanNovelPath}/chapter-${chapterNumber}`;
 
     const name = sanitizeChapterTitle(primaryTitle, chapterNumber, altTitle);
+    const normalizedReleaseTime = formatReleaseTime(releaseTime);
     const existing = byNumber.get(chapterNumber);
 
     if (!existing) {
@@ -468,6 +513,9 @@ class BoxNovelPlugin implements Plugin.PluginBase {
         name,
         path: resolvedPath,
         chapterNumber,
+        ...(normalizedReleaseTime
+          ? { releaseTime: normalizedReleaseTime }
+          : {}),
       });
     } else {
       if (
@@ -484,6 +532,13 @@ class BoxNovelPlugin implements Plugin.PluginBase {
 
       if (!existingHasTitle && candidateHasTitle) {
         existing.name = name;
+      }
+
+      if (
+        normalizedReleaseTime &&
+        (!existing.releaseTime || isFormattedLongDate(normalizedReleaseTime))
+      ) {
+        existing.releaseTime = normalizedReleaseTime;
       }
     }
   }
@@ -618,6 +673,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
                 baseTitle,
                 extTitle || undefined,
                 item.slug,
+                item.publishedAt,
               );
             }
           }
@@ -654,6 +710,10 @@ class BoxNovelPlugin implements Plugin.PluginBase {
       if (!chapterNumber || !Number.isFinite(chapterNumber)) return;
       maxChapterNum = Math.max(maxChapterNum, chapterNumber);
 
+      const domDate = clean(link.children('span').last().text());
+      const releaseTime =
+        domDate && !UI_ACTION_TITLE_RE.test(domDate) ? domDate : undefined;
+
       const altTitle =
         altTitleBySlug.get(hrefPath) || altTitleByChapter.get(chapterNumber);
 
@@ -664,6 +724,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
         primaryTitle,
         altTitle,
         hrefPath,
+        releaseTime,
       );
     });
 
@@ -742,6 +803,7 @@ class BoxNovelPlugin implements Plugin.PluginBase {
               baseTitle,
               extTitle,
               item.slug,
+              item.publishedAt,
             );
           }
         } catch {
