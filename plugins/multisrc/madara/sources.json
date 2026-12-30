@@ -581,15 +581,6 @@
     }
   },
   {
-    "id": "novelnice",
-    "sourceSite": "https://novelnice.com/",
-    "sourceName": "Novel Nice",
-    "options": {
-      "lang": "English",
-      "useNewChapterEndpoint": true
-    }
-  },
-  {
     "id": "novelshort",
     "sourceSite": "https://novel-short.com/",
     "sourceName": "Novel Short",
